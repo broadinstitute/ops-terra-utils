@@ -1,15 +1,29 @@
 """Utilities for looking up dbGaP study metadata and linked publications."""
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from typing import Optional
 
 import backoff
 import requests
 
+# `status` value in the TSV from get_dbgap_publications.py for a publication that dbGaP links to a study but DUOS
+# does not have yet. add_publications_to_duos.py selects the rows with this status.
+NOT_IN_DUOS_STATUS = "Not in DUOS"
+
 DBGAP_FTP_STUDIES_URL = "https://ftp.ncbi.nlm.nih.gov/dbgap/studies"
 PUBMED_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 PUBMED_ARTICLE_URL = "https://pubmed.ncbi.nlm.nih.gov"
+# Number of PMIDs to fetch from PubMed per request
+PUBMED_BATCH_SIZE = 200
+# NCBI E-utilities allows 3 requests/second without an API key
+NCBI_MIN_SECONDS_BETWEEN_REQUESTS = 0.34
+_last_ncbi_request_time = 0.0
+ICITE_PUBS_URL = "https://icite.od.nih.gov/api/pubs"
+# Number of PMIDs to look up per iCite request, kept small enough that the GET URL stays well under length limits
+ICITE_BATCH_SIZE = 200
+ICITE_FIELDS = "pmid,citation_count,citations_per_year,relative_citation_ratio"
 
 _FULL_ACCESSION_PATTERN = re.compile(r"^(phs\d+)\.v(\d+)\.p(\d+)$", re.IGNORECASE)
 _BASE_ACCESSION_PATTERN = re.compile(r"^phs\d+$", re.IGNORECASE)
@@ -131,25 +145,11 @@ def _get_published_date(article: ET.Element) -> Optional[str]:
     return " ".join(date_parts) if date_parts else None
 
 
-def get_pubmed_metadata(pmid: str) -> dict:
-    """
-    Fetch publication metadata for a PubMed ID from NCBI E-utilities, mapped to DUOS publication fields.
-
-    **Args:**
-    - pmid (str): The PubMed ID to look up.
-
-    **Returns:**
-    - dict: Publication metadata with keys `pubmedId`, `journal`, `title`, `url`, `publishedDate`, `doi`,
-        `authors` (list of `{"name": ...}`), and `tags` (MeSH terms).
-    """
-    response = _get(f"{PUBMED_EFETCH_URL}?db=pubmed&id={pmid}&retmode=xml")
-    root = ET.fromstring(response.text)
-    medline_citation = root.find(".//PubmedArticle/MedlineCitation")
-    if medline_citation is None:
-        raise ValueError(f"No PubMed record found for PMID {pmid}")
+def _parse_pubmed_article(medline_citation: ET.Element, pmid: str) -> Optional[dict]:
+    """Map a PubMed `MedlineCitation` element to DUOS publication fields, or None if it has no article."""
     article = medline_citation.find("Article")
     if article is None:
-        raise ValueError(f"No PubMed record found for PMID {pmid}")
+        return None
 
     doi = None
     for elocation_id in article.findall("ELocationID"):
@@ -184,3 +184,82 @@ def get_pubmed_metadata(pmid: str) -> dict:
         "authors": authors,
         "tags": tags,
     }
+
+
+def _wait_for_ncbi_rate_limit() -> None:
+    """NCBI E-utilities allows 3 requests per second without an API key, so space requests out to stay under it."""
+    global _last_ncbi_request_time
+    wait = NCBI_MIN_SECONDS_BETWEEN_REQUESTS - (time.monotonic() - _last_ncbi_request_time)
+    if wait > 0:
+        time.sleep(wait)
+    _last_ncbi_request_time = time.monotonic()
+
+
+def get_pubmed_metadata_batch(pmids: list[str], raise_on_missing: bool = True) -> dict[str, dict]:
+    """
+    Fetch publication metadata for PubMed IDs from NCBI E-utilities, mapped to DUOS publication fields.
+
+    PubMed IDs are requested in batches (rather than one request each) and requests are spaced out to stay under
+    NCBI's rate limit.
+
+    **Args:**
+    - pmids (list[str]): The PubMed IDs to look up. Duplicates are ignored.
+    - raise_on_missing (bool, optional): Whether to raise if PubMed has no record for a PubMed ID. If False,
+        those PubMed IDs are left out of the result instead. Defaults to True.
+
+    **Returns:**
+    - dict[str, dict]: Mapping of PubMed ID to its metadata, with keys `pubmedId`, `journal`, `title`, `url`,
+        `publishedDate`, `doi`, `authors` (list of `{"name": ...}`), and `tags` (MeSH terms).
+
+    **Raises:**
+    - ValueError: If `raise_on_missing` is set and PubMed has no record for one or more of the PubMed IDs.
+    """
+    unique_pmids = list(dict.fromkeys(str(pmid) for pmid in pmids))
+    metadata = {}
+    for start in range(0, len(unique_pmids), PUBMED_BATCH_SIZE):
+        batch = unique_pmids[start:start + PUBMED_BATCH_SIZE]
+        _wait_for_ncbi_rate_limit()
+        response = _get(f"{PUBMED_EFETCH_URL}?db=pubmed&id={','.join(batch)}&retmode=xml")
+        root = ET.fromstring(response.text)
+        for medline_citation in root.findall("PubmedArticle/MedlineCitation"):
+            pmid = _get_text(medline_citation, "PMID")
+            if pmid in batch:
+                article_metadata = _parse_pubmed_article(medline_citation, pmid)
+                if article_metadata:
+                    metadata[pmid] = article_metadata
+    missing = [pmid for pmid in unique_pmids if pmid not in metadata]
+    if missing and raise_on_missing:
+        raise ValueError(f"No PubMed record found for PMID(s) {', '.join(missing)}")
+    return metadata
+
+
+def get_citation_metrics(pmids: list[str]) -> dict[str, dict]:
+    """
+    Fetch citation metrics for publications from the NIH iCite API.
+
+    Metrics are as of when this is called. PubMed IDs iCite has no record of are left out of the result.
+
+    **Args:**
+    - pmids (list[str]): The PubMed IDs to look up. Duplicates are ignored.
+
+    **Returns:**
+    - dict[str, dict]: Mapping of PubMed ID to a dictionary with `citationCount`, `citationsPerYear` and
+        `relativeCitationRatio` (NIH's field-normalized citation measure). A value is None if iCite has not
+        calculated it, e.g. the ratio for a very recent paper.
+    """
+    unique_pmids = list(dict.fromkeys(str(pmid) for pmid in pmids))
+    metrics = {}
+    for start in range(0, len(unique_pmids), ICITE_BATCH_SIZE):
+        batch = unique_pmids[start:start + ICITE_BATCH_SIZE]
+        response = _get(f"{ICITE_PUBS_URL}?pmids={','.join(batch)}&fl={ICITE_FIELDS}")
+        for record in response.json().get("data", []):
+            if record.get("pmid") is None:
+                continue
+            citations_per_year = record.get("citations_per_year")
+            relative_citation_ratio = record.get("relative_citation_ratio")
+            metrics[str(record["pmid"])] = {
+                "citationCount": record.get("citation_count"),
+                "citationsPerYear": None if citations_per_year is None else round(citations_per_year, 3),
+                "relativeCitationRatio": None if relative_citation_ratio is None else round(relative_citation_ratio, 3),
+            }
+    return metrics
