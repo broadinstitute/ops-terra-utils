@@ -7,16 +7,17 @@ For each dbGaP PHS accession provided (with or without a version, e.g. phs002591
 up the latest study version if needed, downloads its GapExchange XML from the dbGaP FTP site, and extracts any
 PubMed IDs linked to the study. It also looks up the matching DUOS study for that PHS ID (skipping and logging a
 warning if none is found, or if more than one DUOS study shares the PHS ID) and checks which of the study's
-PubMed IDs are already registered as publications on that DUOS study. Metadata for each publication (title,
-journal, year, DOI, authors, MeSH tags) is then pulled from NCBI E-utilities, and any publication not already on the
-DUOS study is added to it. The publications that were not already in DUOS are printed per PHS ID and written to
-a TSV file. Every PHS ID appears in the TSV: PHS IDs with nothing to add (no publications in dbGaP, no or multiple
-matching DUOS studies, or all publications already in DUOS) or that failed get a single row explaining why in the
-`status` column.
+PubMed IDs are already registered as publications on that DUOS study. For each publication that is not, metadata
+(title, journal, year, DOI, authors, MeSH tags) is pulled from NCBI E-utilities and citation metrics (citation count,
+citations per year, relative citation ratio) from the NIH iCite API.
 
-Adding publications requires being an admin, the creator, or a data custodian of the DUOS study; otherwise DUOS
-responds with a 403. Use --dry_run to see what would be added without changing anything in DUOS. Use
---continue_on_error to log and record a failure for one PHS accession (e.g. a 404 from dbGaP) and keep going.
+This script only reads from DUOS and never changes anything in it. The publications that are not yet in DUOS are
+printed per PHS ID and written to a TSV file. Every PHS ID appears in the TSV: PHS IDs with nothing to add (no
+publications in dbGaP, no or multiple matching DUOS studies, or all publications already in DUOS) or that failed get
+a single row explaining why in the `status` column. Use add_publications_to_duos.py to add publications from that
+TSV to DUOS.
+
+Use --continue_on_error to log and record a failure for one PHS accession (e.g. a 404 from dbGaP) and keep going.
 """
 import logging
 from argparse import ArgumentParser, Namespace
@@ -27,31 +28,27 @@ from ops_utils.duos_utils.duos_util import DUOS
 from ops_utils.request_util import RunRequest
 from ops_utils.token_util import Token
 
-from utils.dbgap_utils import DbGaPStudy, get_pubmed_metadata
+from utils.dbgap_utils import NOT_IN_DUOS_STATUS, DbGaPStudy, get_citation_metrics, get_pubmed_metadata_batch
 
 logging.basicConfig(
     format="%(levelname)s: %(asctime)s : %(message)s", level=logging.INFO
 )
 
 
-# Keys we add to each result for reporting that are not DUOS publication fields
-NON_DUOS_FIELDS = {"phsId", "duosStudyId", "duosStudyName", "alreadyInDuos", "status"}
-
 # Columns written to the output TSV. There is one row per publication not yet in DUOS, or a single row for a PHS ID
 # with nothing to add or that failed. `status` says which of those it is.
 TSV_COLUMNS = [
-    "phsId", "status", "duosStudyId", "duosStudyName", "pubmedId", "title", "journal", "publishedDate", "doi", "url",
-    "authors", "tags",
+    "phsId", "status", "duosStudyId", "duosStudyName", "pubmedId", "title", "journal", "publishedDate",
+    "citationCount", "citationsPerYear", "relativeCitationRatio", "doi", "url", "authors", "tags",
 ]
 
 
-class DbGaPPublicationsToDuos:
-    """Find the publications linked to a dbGaP study and add any that are missing to the matching DUOS study."""
+class DbGaPPublicationsFinder:
+    """Find the publications linked to a dbGaP study that are missing from the matching DUOS study."""
 
-    def __init__(self, duos: DUOS, skip_pubmed_metadata: bool, dry_run: bool):
+    def __init__(self, duos: DUOS, skip_pubmed_metadata: bool):
         self.duos = duos
         self.skip_pubmed_metadata = skip_pubmed_metadata
-        self.dry_run = dry_run
 
     def get_publications(self, phs_id: str) -> tuple[list[dict], Optional[str]]:
         """
@@ -87,6 +84,13 @@ class DbGaPPublicationsToDuos:
         duos_pmids = {str(pub["pubmedId"]).strip() for pub in duos_publications if pub.get("pubmedId")}
         logging.info(f"DUOS study {duos_study.get('studyId')} already has {len(duos_pmids)} publication(s) with a PMID")
 
+        # Metadata is only needed for publications that are not in DUOS yet. Fetch it for all of them in one go
+        # to stay under NCBI's rate limit
+        pmids_not_in_duos = [pmid for pmid in pmids if str(pmid) not in duos_pmids]
+        pubmed_metadata = {}
+        if pmids_not_in_duos and not self.skip_pubmed_metadata:
+            pubmed_metadata = get_pubmed_metadata_batch(pmids_not_in_duos)
+
         publications = []
         for pmid in pmids:
             publication = {
@@ -96,30 +100,9 @@ class DbGaPPublicationsToDuos:
                 "pubmedId": pmid,
                 "alreadyInDuos": str(pmid) in duos_pmids,
             }
-            if not self.skip_pubmed_metadata:
-                publication.update(get_pubmed_metadata(pmid))
+            publication.update(pubmed_metadata.get(pmid, {}))
             publications.append(publication)
         return publications, None
-
-    def add_missing_to_duos(self, publications: list[dict]) -> None:
-        """Add the publications from `get_publications` that are not already in their DUOS study."""
-        if self.skip_pubmed_metadata or not publications:
-            return
-        duos_study_id = publications[0]["duosStudyId"]
-        publications_to_add = [
-            {key: value for key, value in publication.items() if key not in NON_DUOS_FIELDS}
-            for publication in publications
-            if not publication["alreadyInDuos"]
-        ]
-        if not publications_to_add:
-            logging.info(f"All publications are already in DUOS study {duos_study_id}")
-        elif self.dry_run:
-            logging.info(
-                f"Dry run: would add {len(publications_to_add)} publication(s) to DUOS study "
-                f"{duos_study_id}: {[pub['pubmedId'] for pub in publications_to_add]}"
-            )
-        else:
-            self.duos.add_study_publications(duos_study_id, publications_to_add)
 
 
 def _tsv_value(value: Any) -> str:
@@ -153,7 +136,10 @@ def get_phs_ids(args: Namespace) -> list[str]:
 
 
 def get_args() -> Namespace:
-    parser = ArgumentParser(description="Look up publications linked to dbGaP studies for one or more PHS accessions")
+    parser = ArgumentParser(
+        description="Find publications linked to dbGaP studies that are not yet in DUOS, with their PubMed "
+                    "metadata and citation metrics. Reads from DUOS only and never changes it"
+    )
     phs_group = parser.add_mutually_exclusive_group(required=True)
     phs_group.add_argument(
         "--phs_ids", "-p", nargs="+",
@@ -177,18 +163,15 @@ def get_args() -> Namespace:
     )
     parser.add_argument(
         "--skip_pubmed_metadata", action="store_true",
-        help="If set, only report the PMIDs found in dbGaP without fetching additional metadata from PubMed. "
-             "Publications cannot be added to DUOS without that metadata, so nothing is added to DUOS"
+        help="If set, don't fetch title, journal, authors etc. from PubMed. Only the PMIDs and citation metrics "
+             "are reported. add_publications_to_duos.py fetches the PubMed metadata itself, so this does not "
+             "affect adding publications to DUOS"
     )
     parser.add_argument(
         "--continue_on_error", action="store_true",
-        help="If set, a failure for one PHS accession (e.g. the study is not found in dbGaP, or adding publications "
-             "to DUOS fails) is logged as a warning and the script moves on to the next accession instead of "
-             "stopping. The failure is recorded in the `status` column of the output TSV"
-    )
-    parser.add_argument(
-        "--dry_run", action="store_true",
-        help="If set, log the publications that would be added to DUOS without adding them"
+        help="If set, a failure for one PHS accession (e.g. the study is not found in dbGaP) is logged as a warning "
+             "and the script moves on to the next accession instead of stopping. The failure is recorded in the "
+             "`status` column of the output TSV"
     )
     return parser.parse_args()
 
@@ -200,9 +183,7 @@ if __name__ == '__main__':
     token = Token()
     request_util = RunRequest(token=token)
     duos = DUOS(request_util=request_util, env=args.env)
-    publisher = DbGaPPublicationsToDuos(
-        duos=duos, skip_pubmed_metadata=args.skip_pubmed_metadata, dry_run=args.dry_run
-    )
+    finder = DbGaPPublicationsFinder(duos=duos, skip_pubmed_metadata=args.skip_pubmed_metadata)
 
     results = []
     # The TSV rows for each PHS ID: one per publication not yet in DUOS, or a single row saying why there is none
@@ -210,7 +191,7 @@ if __name__ == '__main__':
     print("=" * 80)
     for phs_id in phs_ids:
         try:
-            publications, skip_reason = publisher.get_publications(phs_id)
+            publications, skip_reason = finder.get_publications(phs_id)
         except Exception as e:
             if not args.continue_on_error:
                 raise
@@ -225,26 +206,26 @@ if __name__ == '__main__':
             status = skip_reason or f"All {len(publications)} publication(s) in dbGaP are already in DUOS"
             logging.info(f"{phs_id}: no publications to add to DUOS. {status}")
             rows_by_phs[phs_id] = [{"phsId": phs_id, "status": status}]
-            print("=" * 80)
-            continue
-
-        try:
-            publisher.add_missing_to_duos(publications)
-            # Nothing is added in a dry run, or without PubMed metadata
-            status = "Not in DUOS" if args.dry_run or args.skip_pubmed_metadata else "Added to DUOS"
-        except Exception as e:
-            if not args.continue_on_error:
-                raise
-            status = f"Failed to add publications to DUOS: {type(e).__name__}: {e}"
-            logging.warning(f"{phs_id}: {status}")
-        for pub in missing:
-            pub["status"] = status
-        rows_by_phs[phs_id] = missing
+        else:
+            for pub in missing:
+                pub["status"] = NOT_IN_DUOS_STATUS
+            rows_by_phs[phs_id] = missing
         print("=" * 80)
 
     logging.info(f"Found {len(results)} publication(s) across {len(phs_ids)} PHS accession(s)")
 
     tsv_rows = [row for rows in rows_by_phs.values() for row in rows]
+    pmids = [row["pubmedId"] for row in tsv_rows if row.get("pubmedId")]
+    try:
+        citation_metrics = get_citation_metrics(pmids)
+        logging.info(f"Got citation metrics for {len(citation_metrics)} of {len(set(pmids))} publication(s)")
+    except Exception as e:
+        # Don't lose the rest of the results because the citation lookup failed
+        logging.warning(f"Could not get citation metrics, leaving them blank: {type(e).__name__}: {e}")
+        citation_metrics = {}
+    for row in tsv_rows:
+        if row.get("pubmedId") in citation_metrics:
+            row.update(citation_metrics[row["pubmedId"]])
     write_missing_publications_tsv(tsv_rows, args.output_tsv)
 
     print("Publications found in dbGaP that are not yet in DUOS:")
@@ -253,7 +234,10 @@ if __name__ == '__main__':
             outcome = "FAILED" if rows[0]["status"].startswith("Failed") else "nothing to add"
             print(f"\n{phs_id}: {outcome}. {rows[0]['status']}")
             continue
-        print(f"\n{phs_id}: {len(rows)} not in DUOS ({rows[0]['status']})")
+        print(f"\n{phs_id}: {len(rows)} not in DUOS")
         for pub in rows:
-            print(f"  PMID {pub['pubmedId']}: {pub.get('title') or '(no title; PubMed metadata skipped)'}")
+            citations = f" [{pub['citationCount']} citations]" if pub.get("citationCount") is not None else ""
+            print(
+                f"  PMID {pub['pubmedId']}: {pub.get('title') or '(no title; PubMed metadata skipped)'}{citations}"
+            )
     logging.info(f"Wrote {len(tsv_rows)} row(s) for {len(phs_ids)} PHS accession(s) to {args.output_tsv}")
