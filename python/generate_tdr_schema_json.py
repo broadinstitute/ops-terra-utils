@@ -121,7 +121,7 @@ if __name__ == '__main__':
                 all_fields_non_required=False,
                 allow_disparate_data_types_in_column=args.force_disparate_rows_to_string,
             ).infer_schema()
-            # The Terra ID column is the primary key, as it is when ingesting with TerraWorkspaceTableIngest
+            # The Terra ID column is the primary key, as it is when ingesting with TerraWorkspaceTableToTDRIngest
             schema["primaryKey"] = [primary_key]
 
             schema_metadata.append(schema)

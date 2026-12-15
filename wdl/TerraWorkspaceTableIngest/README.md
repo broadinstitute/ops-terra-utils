@@ -5,7 +5,7 @@ This workflow automates the process of ingesting all metadata and related files 
 By default the TDR table schema is inferred from the data. To use your own schema instead (for example to follow the OMOP standard), set `tdr_schema_json` to the GCS path of a TDR schema JSON file. The file can be any of:
 * a TDR schema object, `{"tables": [...], "relationships": [...]}` (the `schema` section of a TDR dataset create request)
 * an object holding one under `schema`, such as a full dataset create request
-* a list of tables, which is what the `GetTdrSchemaJson` workflow writes, so you can generate a schema, edit it and use it here
+* a list of tables, which is what the `GenerateTdrSchemaJson` workflow writes, so you can generate a schema, edit it and use it here
 
 When `tdr_schema_json` is set:
 * Every table in the schema that is not already in the dataset is created, whether or not there is data for it in this run, and then every relationship in the schema that is not already in the dataset is added. The whole schema is checked first (including that every key is one TDR uses, so a typo such as `primary_key` is caught): if it is invalid the workflow fails before anything is changed. Tables are created first and relationships second, as two TDR schema updates, so if TDR itself rejects a relationship that passed these checks, the tables it already created stay.
