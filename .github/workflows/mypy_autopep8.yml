@@ -19,14 +19,14 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install \
             mypy==1.13.0 \
-            autopep8==2.0.4 \
+            autopep8==2.3.2 \
             types-requests \
             types-python-dateutil \
             types-pytz
@@ -38,7 +38,7 @@ jobs:
             --disallow-incomplete-defs \
             --disallow-untyped-calls \
             --ignore-missing-imports \
-            --python-version=3.11 \
+            --python-version=3.13 \
             --exclude '^python/tests/'
 
       - name: Run autopep8 (check only)

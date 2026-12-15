@@ -17,13 +17,13 @@ repos:
     rev: v1.13.0
     hooks:
     -   id: mypy # Mypy is a static type checker for Python.
-        language_version: python3.11
+        language_version: python3.13
         args: [
             --disallow-untyped-defs,
             --disallow-incomplete-defs,
             --disallow-untyped-calls,
             --ignore-missing-imports,
-            --python-version=3.11
+            --python-version=3.13
         ]
         exclude: "^python/tests/"
         additional_dependencies: [
@@ -31,7 +31,7 @@ repos:
             "types-python-dateutil",
             "types-pytz"
         ]
--   repo: https://github.com/pre-commit/mirrors-autopep8
-    rev: v2.0.4
+-   repo: https://github.com/hhatto/autopep8
+    rev: v2.3.2
     hooks:
     -   id: autopep8

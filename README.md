@@ -45,7 +45,7 @@ docker run -v $(pwd):/app us-central1-docker.pkg.dev/operations-portal-427515/op
 ```
 
 ## Setting Up pyenv to Run Scripts Locally
-[pyenv](https://github.com/pyenv/pyenv) lets you keep a dedicated Python environment for this repo, so the packages the scripts need (including [pyops-service-toolkit](https://github.com/broadinstitute/pyops-service-toolkit), which provides `ops_utils`) don't clash with anything else on your machine. The Docker image uses Python 3.11.9, so use that locally too.
+[pyenv](https://github.com/pyenv/pyenv) lets you keep a dedicated Python environment for this repo, so the packages the scripts need (including [pyops-service-toolkit](https://github.com/broadinstitute/pyops-service-toolkit), which provides `ops_utils`) don't clash with anything else on your machine. The Docker image uses Python 3.13.14, so use that locally too.
 
 ### Install pyenv
 On macOS with [Homebrew](https://brew.sh):
@@ -63,13 +63,13 @@ For other platforms, see the [pyenv installation instructions](https://github.co
 
 ### Install Python
 ```bash
-pyenv install 3.11.9
+pyenv install 3.13.14
 ```
 
 ### Create and use a virtual environment
 Create the virtual environment (this one is named `py-ops`, but you can pick any name):
 ```bash
-pyenv virtualenv 3.11.9 py-ops
+pyenv virtualenv 3.13.14 py-ops
 ```
 List your Python versions and virtual environments:
 ```bash

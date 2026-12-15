@@ -438,7 +438,7 @@ class UpdateWorkspaceAttributes:
             for workflow_config in self.workflow_config_list:
                 # Get the read me link for the workflow added to workflow description
                 workspace_description += f"* {workflow_config.workflow_name} - " + \
-                                         f"[READ ME]({workflow_config.workflow_info['read_me_link']})\n"
+                    f"[READ ME]({workflow_config.workflow_info['read_me_link']})\n"
         return workspace_description
 
     def run(self) -> None:

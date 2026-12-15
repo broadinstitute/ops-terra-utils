@@ -20,7 +20,7 @@ class GetSampleInfo:
         a.output_path, s.timestamp as task_time, a.sample_id
 FROM `{self.google_project}.dragen_illumina.job_array` as a
 join `{self.google_project}.dragen_illumina.tasks_status` as s on a.job_id = s.job_id
-  and CAST(a.batch_task_index AS STRING)=REGEXP_EXTRACT(task_id, r'group0-(\d+)')
+  and CAST(a.batch_task_index AS STRING)=REGEXP_EXTRACT(task_id, r'group0-(\\d+)')
 where DATETIME "{self.maximum_run_date}" > a.timestamp
 and DATETIME "{self.minimum_run_date}" < a.timestamp"""
 
