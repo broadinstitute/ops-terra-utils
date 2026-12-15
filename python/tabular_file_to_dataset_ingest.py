@@ -3,7 +3,7 @@ import logging
 import os
 import re
 import tempfile
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional, Union
 
 from ops_utils.csv_util import Csv
 from ops_utils.gcp_utils import GCPCloudFunctions
@@ -11,10 +11,18 @@ from ops_utils.vars import ARG_DEFAULTS
 from ops_utils import comma_separated_list
 from ops_utils.tdr_utils.tdr_api_utils import TDR, FilterOutSampleIdsAlreadyInDataset
 from ops_utils.tdr_utils.tdr_ingest_utils import BatchIngest
-from ops_utils.tdr_utils.tdr_table_utils import SetUpTDRTables
+from ops_utils.tdr_utils.tdr_schema_validation_utils import TDRSchemaValidationError, ValidateRowsAgainstTDRSchema
+from ops_utils.tdr_utils.tdr_table_utils import SetUpTDRTables, SetUpTDRTablesFromSchema, TDRSchemaSetUpResult
 from ops_utils.token_util import Token
 from ops_utils.request_util import RunRequest
 from ops_utils.terra_util import TerraWorkspace
+
+from utils.tdr_ingest_helpers import (
+    TableIngestFailures,
+    allow_extra_columns_for_table,
+    get_target_table_from_schema,
+    load_tdr_schema_json,
+)
 
 
 logging.basicConfig(
@@ -129,6 +137,15 @@ def get_args() -> argparse.Namespace:
              "anyway and force the file data to match TDR schema",
     )
     parser.add_argument(
+        "--tdr_schema_json",
+        required=False,
+        help="Optional: GCS path (gs://...) to a TDR schema JSON to use instead of inferring the schema from the "
+             "files. Every table in it that is not already in the dataset is created, with or without a file. Each "
+             "file is checked against (and cast to) its table in the schema; a file that does not match is skipped, "
+             "the rest are still ingested, and the run fails at the end. Each table's primary key comes from the "
+             "schema",
+    )
+    parser.add_argument(
         "--service_account_json",
         "-saj",
         type=str,
@@ -190,12 +207,56 @@ def iter_typed_rows(csv_util: Csv) -> Iterator[dict]:
         yield {k: convert_value(v) for k, v in row.items()}
 
 
+def iter_rows_cast_to_table(
+        csv_util: Csv, validator: ValidateRowsAgainstTDRSchema, primary_key_column: str,
+        records_to_ingest: Optional[set]
+) -> Iterator[dict]:
+    """
+    Lazily read the rows to ingest from the file, cast to the types of a TDR table. Reads the file from the start.
+
+    The values are cast straight from the text in the file (rather than from convert_value's guess at a type), so
+    e.g. '1.50' in a string column stays '1.50'. Rows are picked by records_to_ingest on that text too, before
+    casting, so only the rows that will be ingested are checked.
+    """
+    return validator.validate(
+        filter_to_records(
+            rows=csv_util.iter_dicts_from_tsv(),
+            primary_key_column=primary_key_column,
+            records_to_ingest=records_to_ingest
+        )
+    )
+
+
+def get_primary_key_from_schema(target_table: dict, primary_key: Optional[str], input_file: str) -> Optional[str]:
+    """
+    Get the primary key column for a file being ingested into a table from a provided schema.
+
+    The schema's primary key is used. If one was also passed in for the file it must be the same. Returns None if
+    the schema's table has no primary key and none was passed in, so the first column of the file is used.
+    """
+    schema_primary_key = target_table.get("primaryKey") or []
+    if len(schema_primary_key) > 1:
+        raise TDRSchemaValidationError(
+            f"Table '{target_table['name']}' has a primary key of more than one column ({schema_primary_key}), which "
+            "this workflow does not support"
+        )
+    if schema_primary_key:
+        if primary_key and primary_key != schema_primary_key[0]:
+            raise TDRSchemaValidationError(
+                f"The primary key given for {input_file} is '{primary_key}', but table '{target_table['name']}' has "
+                f"primary key '{schema_primary_key[0]}' in the TDR schema. Leave the primary key for this file "
+                "empty to use the schema's"
+            )
+        return schema_primary_key[0]
+    return primary_key
+
+
 def filter_to_records(
         rows: Iterable[dict], primary_key_column: str, records_to_ingest: Optional[set]
 ) -> Iterator[dict]:
     """Lazily keep only the rows whose primary key is in records_to_ingest, or all rows if it is not provided."""
     for row in rows:
-        if records_to_ingest is None or str(row[primary_key_column]) in records_to_ingest:
+        if records_to_ingest is None or str(row.get(primary_key_column)) in records_to_ingest:
             yield row
 
 
@@ -217,8 +278,8 @@ class PrimaryKeyValidator:
         """Yield each row, raising a ValueError if a duplicate primary key is found or once any are found missing."""
         for row in rows:
             self.row_count += 1
-            key = row[self.primary_key_column]
-            if key is None:
+            key = row.get(self.primary_key_column)
+            if key is None or key == "":
                 # file line number, accounting for the header row
                 self._missing_key_lines.append(self.row_count + 1)
             elif key in self._keys:
@@ -292,6 +353,10 @@ class IngestTabularFilesToTDR:
     The files, target table names and (optional) primary keys are matched up by position. Each file is then validated,
     has its TDR table schema created or checked, and is ingested, one at a time. Everything passed in is validated
     before anything is downloaded or ingested.
+
+    If a TDR schema is provided, every table in it is created up front (if not already in the dataset) and each file
+    is checked against its table instead of a schema being inferred from it. A file that fails is skipped so the rest
+    are still ingested, and the run fails at the end.
     """
 
     def __init__(
@@ -311,6 +376,7 @@ class IngestTabularFilesToTDR:
             force_disparate_rows_to_string: bool = False,
             trunc_and_reload: bool = False,
             ignore_existing_schema_mismatch: bool = False,
+            tdr_schema: Optional[Union[dict, list]] = None,
     ):
         self.tdr = tdr
         self.dataset_id = dataset_id
@@ -330,6 +396,8 @@ class IngestTabularFilesToTDR:
             input_files=input_files, target_table_names=target_table_names, primary_keys=primary_keys
         )
         self.file_uuids_dict: Optional[dict] = None
+        self.tdr_schema = tdr_schema
+        self.schema_set_up: Optional[TDRSchemaSetUpResult] = None
 
     def _set_up_file_uuids(self) -> None:
         """Download the dictionary of file paths to UUIDs once, since it is the same for every table in the dataset."""
@@ -372,12 +440,76 @@ class IngestTabularFilesToTDR:
             table_info_dict=table_info_dict,
             all_fields_non_required=self.all_fields_non_required,
             force_disparate_rows_to_string=self.force_disparate_rows_to_string,
-            ignore_existing_schema_mismatch=self.ignore_existing_schema_mismatch
+            ignore_existing_schema_mismatch=self.ignore_existing_schema_mismatch,
+            raise_on_mismatch=True
         ).run()
         logging.info(f"Got {validator.row_count} rows in {input_file}")
 
-    def _ingest_rows(self, csv_util: Csv, target_table_name: str, primary_key_column_name: str) -> None:
-        """Ingest the rows of the file into the (already set up) TDR table one batch at a time."""
+    def _validate_against_table(
+            self, csv_util: Csv, input_file: str, primary_key_column_name: str, target_table: dict,
+            allow_extra_columns: bool, check_primary_key: bool = True
+    ) -> None:
+        """
+        Read the whole file, checking every row fits the TDR table and (if check_primary_key) that the primary key is
+        present and unique.
+
+        Raises a TDRSchemaValidationError describing every problem found, before anything is ingested.
+        """
+        schema_validator = ValidateRowsAgainstTDRSchema(
+            table_schema=target_table, allow_extra_columns=allow_extra_columns
+        )
+        # Checked on the cast values, so e.g. '1' and '1.0' in an int64 key column are the same key
+        keys: set = set()
+        duplicate_keys: list = []
+        duplicate_count = 0
+        missing_key_rows: list[int] = []
+        rows = iter_rows_cast_to_table(
+            csv_util=csv_util,
+            validator=schema_validator,
+            primary_key_column=primary_key_column_name,
+            records_to_ingest=self.records_to_ingest_set
+        )
+        for row_number, row in enumerate(rows, start=1):
+            if not check_primary_key:
+                continue
+            key = row.get(primary_key_column_name)
+            if key is None:
+                missing_key_rows.append(row_number)
+            elif key in keys:
+                duplicate_count += 1
+                if len(duplicate_keys) < 5:
+                    duplicate_keys.append(key)
+            else:
+                keys.add(key)
+
+        problems = []
+        schema_problems = schema_validator.error_message()
+        if schema_problems:
+            problems.append(schema_problems)
+        if duplicate_count:
+            problems.append(
+                f"Primary key column '{primary_key_column_name}' has {duplicate_count} duplicate value(s) in "
+                f"{input_file} (first few: {duplicate_keys})"
+            )
+        # An empty key is already reported above if the key is required in the TDR table
+        if missing_key_rows and primary_key_column_name not in schema_validator.required_columns:
+            problems.append(
+                f"Primary key column '{primary_key_column_name}' is empty in {len(missing_key_rows)} row(s) of "
+                f"{input_file} (rows, first 10: {missing_key_rows[:10]})"
+            )
+        if problems:
+            raise TDRSchemaValidationError("\n".join(problems))
+        logging.info(f"All {schema_validator.row_count} rows in {input_file} match table '{target_table['name']}'")
+
+    def _ingest_rows(
+            self, csv_util: Csv, target_table_name: str, primary_key_column_name: str, target_table: Optional[dict],
+            allow_extra_columns: bool
+    ) -> None:
+        """
+        Ingest the rows of the file into the (already set up) TDR table one batch at a time.
+
+        If target_table is given, the rows are cast to its types (they have already been checked against it).
+        """
         if self.trunc_and_reload:
             logging.info(
                 f"Requested trunc and reload - all rows in table {target_table_name} in the target TDR dataset will "
@@ -385,11 +517,24 @@ class IngestTabularFilesToTDR:
             )
             self.tdr.soft_delete_all_table_entries(dataset_id=self.dataset_id, table_name=target_table_name)
 
-        rows_to_ingest: Iterable[dict] = filter_to_records(
-            rows=iter_typed_rows(csv_util),
-            primary_key_column=primary_key_column_name,
-            records_to_ingest=self.records_to_ingest_set
-        )
+        rows_to_ingest: Iterable[dict]
+        if target_table:
+            rows_to_ingest = iter_rows_cast_to_table(
+                csv_util=csv_util,
+                validator=ValidateRowsAgainstTDRSchema(
+                    table_schema=target_table, allow_extra_columns=allow_extra_columns
+                ),
+                primary_key_column=primary_key_column_name,
+                records_to_ingest=self.records_to_ingest_set
+            )
+            tdr_table_schema_info: Optional[dict] = {column["name"]: column for column in target_table["columns"]}
+        else:
+            rows_to_ingest = filter_to_records(
+                rows=iter_typed_rows(csv_util),
+                primary_key_column=primary_key_column_name,
+                records_to_ingest=self.records_to_ingest_set
+            )
+            tdr_table_schema_info = None
         if self.filter_existing_ids:
             # Filter out sample ids that are already in the dataset
             rows_to_ingest = FilterOutSampleIdsAlreadyInDataset(
@@ -399,14 +544,6 @@ class IngestTabularFilesToTDR:
                 target_table_name=target_table_name,
                 filter_entity_id=primary_key_column_name,
             ).iter_filtered()
-
-        # Only use this to make the file data match what TDR schema is set to if ignore_schema_mismatch is used
-        if self.ignore_existing_schema_mismatch:
-            tdr_table_schema_info = self.tdr.get_table_schema_info(
-                dataset_id=self.dataset_id, table_name=target_table_name
-            )
-        else:
-            tdr_table_schema_info = None
 
         BatchIngest(
             ingest_metadata=rows_to_ingest,
@@ -424,7 +561,26 @@ class IngestTabularFilesToTDR:
         ).run()
 
     def _ingest_one(self, input_file: str, target_table_name: str, primary_key: Optional[str]) -> None:
-        """Validate a single tabular file, set up its TDR table schema and ingest its rows into that table."""
+        """Validate a single tabular file, set up or check its TDR table and ingest its rows into that table."""
+        allow_extra_columns = allow_extra_columns_for_table(
+            schema_set_up=self.schema_set_up,
+            table_name=target_table_name,
+            ignore_existing_schema_mismatch=self.ignore_existing_schema_mismatch
+        )
+        target_table: Optional[dict] = None
+        if self.schema_set_up:
+            # Checked before the file is downloaded, since it does not depend on the file
+            target_table = get_target_table_from_schema(
+                schema_set_up=self.schema_set_up,
+                table_name=target_table_name,
+                ignore_existing_schema_mismatch=self.ignore_existing_schema_mismatch
+            )
+            primary_key = get_primary_key_from_schema(
+                target_table=target_table, primary_key=primary_key, input_file=input_file
+            )
+        # Without a schema the key column is always checked. With one, only if the table (or the caller) has a key:
+        # otherwise the first column is only used to pick records_to_ingest and filter existing ids
+        check_primary_key = not self.schema_set_up or bool(primary_key)
         with tempfile.TemporaryDirectory() as tmp_dir:
             csv_util = Csv(
                 file_path=download_file(input_file=input_file, local_dir=tmp_dir),
@@ -433,28 +589,68 @@ class IngestTabularFilesToTDR:
             primary_key_column_name = get_primary_key_column(
                 csv_util=csv_util, input_file=input_file, primary_key=primary_key
             )
-            self._validate_and_set_up_table(
-                csv_util=csv_util,
-                input_file=input_file,
-                target_table_name=target_table_name,
-                primary_key_column_name=primary_key_column_name
-            )
+            if not target_table:
+                self._validate_and_set_up_table(
+                    csv_util=csv_util,
+                    input_file=input_file,
+                    target_table_name=target_table_name,
+                    primary_key_column_name=primary_key_column_name
+                )
+                # Only check the file against the TDR table if ignore_existing_schema_mismatch is used, since
+                # otherwise the table was inferred from (or already matches) the file. This makes the file data
+                # match the TDR schema types
+                if self.ignore_existing_schema_mismatch:
+                    target_table = self.tdr.get_table_schema_info(
+                        dataset_id=self.dataset_id, table_name=target_table_name
+                    )
+            if target_table:
+                # Fails the table (before anything is deleted or ingested) if any row does not fit
+                self._validate_against_table(
+                    csv_util=csv_util,
+                    input_file=input_file,
+                    primary_key_column_name=primary_key_column_name,
+                    target_table=target_table,
+                    allow_extra_columns=allow_extra_columns,
+                    check_primary_key=check_primary_key
+                )
             self._ingest_rows(
                 csv_util=csv_util,
                 target_table_name=target_table_name,
-                primary_key_column_name=primary_key_column_name
+                primary_key_column_name=primary_key_column_name,
+                target_table=target_table,
+                allow_extra_columns=allow_extra_columns
             )
 
     def run(self) -> None:
-        """Ingest each file into its matching table, one at a time. Stops at the first failure."""
+        """
+        Ingest each file into its matching table, one at a time.
+
+        A file that fails is skipped so the rest are still ingested, and the run fails at the end with every failure.
+        An invalid provided schema fails the run before anything is changed.
+        """
+        if self.tdr_schema is not None:
+            logging.info(
+                "Using the provided TDR schema instead of inferring one, so all_fields_non_required and "
+                "force_disparate_rows_to_string are not used"
+            )
+            # Creates every table (and relationship) in the schema that is not in the dataset yet
+            self.schema_set_up = SetUpTDRTablesFromSchema(
+                tdr=self.tdr, dataset_id=self.dataset_id, tdr_schema=self.tdr_schema
+            ).run()
         self._set_up_file_uuids()
+        failures = TableIngestFailures()
         total = len(self.ingest_tuples)
         for i, (input_file, target_table_name, primary_key) in enumerate(self.ingest_tuples, start=1):
             logging.info(f"Starting {i} of {total}: ingesting {input_file} into table {target_table_name}")
-            self._ingest_one(
-                input_file=input_file, target_table_name=target_table_name, primary_key=primary_key
-            )
+            try:
+                self._ingest_one(
+                    input_file=input_file, target_table_name=target_table_name, primary_key=primary_key
+                )
+            except Exception as e:
+                failures.add(table_name=target_table_name, error=e)
+                continue
             logging.info(f"Finished {i} of {total}: {target_table_name}")
+        failures.exit_if_any(total_tables=total)
 
 
 if __name__ == "__main__":
@@ -481,4 +677,6 @@ if __name__ == "__main__":
         force_disparate_rows_to_string=args.force_disparate_rows_to_string,
         trunc_and_reload=args.trunc_and_reload,
         ignore_existing_schema_mismatch=args.ignore_existing_schema_mismatch,
+        # Read first so a bad path or invalid JSON fails before anything else is done
+        tdr_schema=load_tdr_schema_json(args.tdr_schema_json) if args.tdr_schema_json else None,
     ).run()

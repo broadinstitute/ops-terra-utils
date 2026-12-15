@@ -5,6 +5,7 @@ schema JSON based on the provided metadata. Note that this script does not inter
 demonstrate what the resulting schema would look like if the data were imported into TDR.
 
 ## Notes
+* Each table in the output has a `primaryKey`: the Terra ID column (e.g. `sample_id`) for a workspace table, or the first column for a TSV, matching what `TerraWorkspaceTableIngest` and `TerraTableDataFileToTDRIngest` use. The output can be edited and passed to either of those workflows as `tdr_schema_json`.
 * Please provide _either_ the `input_metadata_tsv` OR a combination of `billing_project`, `workspace_name`, and
   `terra_table_names`.
 

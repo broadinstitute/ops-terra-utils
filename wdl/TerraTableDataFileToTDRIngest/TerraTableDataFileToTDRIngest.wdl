@@ -19,6 +19,7 @@ workflow TerraTableDataFileToTDRIngest {
         Boolean force_disparate_rows_to_string = true
         Boolean trunc_and_reload
         Boolean ignore_existing_schema_mismatch = false
+        String? tdr_schema_json
         Int memory_gb = 4
     }
 
@@ -49,7 +50,8 @@ workflow TerraTableDataFileToTDRIngest {
             all_fields_non_required = all_fields_non_required,
             force_disparate_rows_to_string = force_disparate_rows_to_string,
             trunc_and_reload = trunc_and_reload,
-            ignore_existing_schema_mismatch = ignore_existing_schema_mismatch
+            ignore_existing_schema_mismatch = ignore_existing_schema_mismatch,
+            tdr_schema_json = tdr_schema_json
     }
 }
 
@@ -74,6 +76,7 @@ task IngestTabularFileToDataset {
         Boolean force_disparate_rows_to_string
         Boolean trunc_and_reload
         Boolean ignore_existing_schema_mismatch
+        String? tdr_schema_json
     }
 
     command <<<
@@ -93,7 +96,8 @@ task IngestTabularFileToDataset {
         ~{if all_fields_non_required then "--all_fields_non_required" else ""} \
         ~{if force_disparate_rows_to_string then "--force_disparate_rows_to_string" else ""} \
         ~{if trunc_and_reload then "--trunc_and_reload" else ""} \
-        ~{if ignore_existing_schema_mismatch then "--ignore_existing_schema_mismatch" else ""}
+        ~{if ignore_existing_schema_mismatch then "--ignore_existing_schema_mismatch" else ""} \
+        ~{"--tdr_schema_json " + tdr_schema_json}
     >>>
 
     runtime {
