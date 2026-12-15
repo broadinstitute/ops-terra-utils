@@ -570,13 +570,14 @@ class IngestTabularFilesToTDR:
         target_table: Optional[dict] = None
         if self.schema_set_up:
             # Checked before the file is downloaded, since it does not depend on the file
-            target_table = get_target_table_from_schema(
+            schema_table: dict = get_target_table_from_schema(
                 schema_set_up=self.schema_set_up,
                 table_name=target_table_name,
                 ignore_existing_schema_mismatch=self.ignore_existing_schema_mismatch
             )
+            target_table = schema_table
             primary_key = get_primary_key_from_schema(
-                target_table=target_table, primary_key=primary_key, input_file=input_file
+                target_table=schema_table, primary_key=primary_key, input_file=input_file
             )
         # Without a schema the key column is always checked. With one, only if the table (or the caller) has a key:
         # otherwise the first column is only used to pick records_to_ingest and filter existing ids
