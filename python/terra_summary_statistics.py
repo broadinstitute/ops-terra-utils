@@ -65,7 +65,7 @@ def get_args() -> Namespace:
         "--data_dictionary_file",
         "-d", type=str,
         help=f"Input tsv to validate against what exists in the workspace. Headers should:  {INPUT_HEADERS}. "
-             "Not required and if provided does not need every column filled out"
+        "Not required and if provided does not need every column filled out"
     )
     parser.add_argument(
         "--output_dir",

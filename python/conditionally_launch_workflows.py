@@ -120,8 +120,11 @@ class FilterSubmissionsLaunchFailures:
         logging.info(f"Found {len(all_workspace_entities)} entities for entity type: {self.entity_type}")
         entities_with_to_exclude_removed = [
             e for e in all_workspace_entities if e not in self.entities_to_exclude]  # type:ignore[operator]
+        num_excluded = len(self.entities_to_exclude)  # type:ignore[arg-type]
         logging.info(
-            f"Removed {len(self.entities_to_exclude)} by user request. {len(entities_with_to_exclude_removed)} entities remain after exclusion.")  # type:ignore[arg-type]
+            f"Removed {num_excluded} by user request. "
+            f"{len(entities_with_to_exclude_removed)} entities remain after exclusion."
+        )
 
         # Get entities that have submissions
         logging.info("Checking for remaining entities without submissions")

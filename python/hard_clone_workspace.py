@@ -61,7 +61,7 @@ def get_args() -> Namespace:
         required=False,
         default=MAX_TIME_TO_CHECK_FOR_PERMISSIONS,
         help=f"Max time to wait for permissions before exiting. Defaults to {MAX_TIME_TO_CHECK_FOR_PERMISSIONS} hours "
-             f"if not provided. Cannot be more than {MAX_TIME_TO_CHECK_FOR_PERMISSIONS} hours."
+        f"if not provided. Cannot be more than {MAX_TIME_TO_CHECK_FOR_PERMISSIONS} hours."
     )
     parser.add_argument(
         "--skip_check_if_already_copied",

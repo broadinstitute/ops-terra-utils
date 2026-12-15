@@ -46,7 +46,7 @@ def get_args() -> argparse.Namespace:
         type=int,
         default=ARG_DEFAULTS['batch_size_to_delete_files'],
         help=f"The batch size to submit all delete jobs together and wait until all have completed before moving to "
-             f"next batch. Defaults to {ARG_DEFAULTS['batch_size_to_delete_files']}"
+        f"next batch. Defaults to {ARG_DEFAULTS['batch_size_to_delete_files']}"
     )
 
     return parser.parse_args()
