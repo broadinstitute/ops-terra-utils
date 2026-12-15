@@ -80,13 +80,18 @@ if __name__ == '__main__':
     schema_metadata = []
 
     if args.input_tsv:
-        metadata = Csv(file_path=args.input_tsv).create_list_of_dicts_from_tsv()
+        csv_util = Csv(file_path=args.input_tsv)
+        metadata = csv_util.create_list_of_dicts_from_tsv()
         schema = InferTDRSchema(
             input_metadata=metadata,
             table_name=Path(args.input_tsv).stem,
             all_fields_non_required=False,
             allow_disparate_data_types_in_column=args.force_disparate_rows_to_string,
         ).infer_schema()
+        # The first column is the primary key, as it is when ingesting a file with TerraTableDataFileToTDRIngest
+        headers = list(csv_util.get_header_order_from_tsv() or [])
+        if headers:
+            schema["primaryKey"] = [headers[0]]
         schema_metadata.append(schema)
     else:
         token = Token()
@@ -116,6 +121,8 @@ if __name__ == '__main__':
                 all_fields_non_required=False,
                 allow_disparate_data_types_in_column=args.force_disparate_rows_to_string,
             ).infer_schema()
+            # The Terra ID column is the primary key, as it is when ingesting with TerraWorkspaceTableToTDRIngest
+            schema["primaryKey"] = [primary_key]
 
             schema_metadata.append(schema)
 
